@@ -40,6 +40,7 @@ public class BaseEntity {
             createdAt = new Date();
         }
         updatedAt = new Date();
+        isDeleted = false;
     }
 
     @PreUpdate

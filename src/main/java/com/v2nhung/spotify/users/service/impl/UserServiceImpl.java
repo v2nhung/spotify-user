@@ -1,5 +1,6 @@
 package com.v2nhung.spotify.users.service.impl;
 
+import com.v2nhung.spotify.users.dto.request.RegisterRequestDto;
 import com.v2nhung.spotify.users.dto.request.UserRequestDto;
 import com.v2nhung.spotify.users.dto.response.UserResponseDto;
 import com.v2nhung.spotify.users.data.entity.RoleEntity;
@@ -12,19 +13,17 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.keycloak.admin.client.CreatedResponseUtil;
 import org.keycloak.admin.client.Keycloak;
-import org.keycloak.admin.client.resource.UserResource;
-import org.keycloak.admin.client.resource.UsersResource;
 import org.keycloak.representations.idm.CredentialRepresentation;
-import org.keycloak.representations.idm.RoleRepresentation;
 import org.keycloak.representations.idm.UserRepresentation;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.CollectionUtils;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -32,6 +31,8 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 @Slf4j
 public class UserServiceImpl implements UserService {
+
+    private static final String DEFAULT_ROLE = "ROLE_USER";
 
     private final Keycloak keycloak;
     private final UserRepository userRepository;
@@ -42,14 +43,21 @@ public class UserServiceImpl implements UserService {
 
     @Override
     @Transactional
-    public UserResponseDto createUser(UserRequestDto request) {
+    public UserResponseDto register(RegisterRequestDto request) {
         if (userRepository.existsByUsername(request.getUsername())) {
-            throw new RuntimeException("Username already exists: " + request.getUsername());
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Username already exists: " + request.getUsername());
         }
         if (userRepository.existsByEmail(request.getEmail())) {
-            throw new RuntimeException("Email already exists: " + request.getEmail());
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Email already exists: " + request.getEmail());
         }
 
+        RoleEntity defaultRole = roleRepository.findByName(DEFAULT_ROLE)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR,
+                        "Default role " + DEFAULT_ROLE + " not found in DB"));
+
+        String keycloakId = null;
         try {
             UserRepresentation kcUser = new UserRepresentation();
             kcUser.setUsername(request.getUsername());
@@ -64,43 +72,37 @@ public class UserServiceImpl implements UserService {
             credential.setTemporary(false);
             kcUser.setCredentials(Collections.singletonList(credential));
 
-            UsersResource usersResource = keycloak.realm(realm).users();
-            Response response = usersResource.create(kcUser);
-
+            Response response = keycloak.realm(realm).users().create(kcUser);
             if (response.getStatus() != 201) {
                 if (response.getStatus() == 409) {
-                    throw new RuntimeException("User already exists in Keycloak");
+                    throw new ResponseStatusException(HttpStatus.CONFLICT,
+                            "User already exists in Keycloak");
                 }
-                throw new RuntimeException("Failed to create user in Keycloak, status code: " + response.getStatus());
+                throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,
+                        "Failed to create user in Keycloak, status code: " + response.getStatus());
             }
 
-            String keycloakId = CreatedResponseUtil.getCreatedId(response);
-
-            Set<RoleEntity> assignedRoles = new HashSet<>();
-            if (CollectionUtils.isEmpty(request.getRoles())) {
-                RoleEntity defaultRole = roleRepository.findByName("ROLE_USER")
-                        .orElseThrow(() -> new RuntimeException("Default role ROLE_USER not found in DB"));
-                assignedRoles.add(defaultRole);
-            } else {
-                assignedRoles = roleRepository.findAllByNameIn(request.getRoles());
-            }
-
-            // Sync roles to Keycloak
-            syncRolesToKeycloak(keycloakId, assignedRoles.stream().map(RoleEntity::getName).collect(Collectors.toSet()));
+            keycloakId = CreatedResponseUtil.getCreatedId(response);
 
             UserEntity user = UserEntity.builder()
                     .keycloakId(keycloakId)
                     .username(request.getUsername())
                     .email(request.getEmail())
                     .fullName(request.getFullName())
-                    .roles(assignedRoles)
+                    .roles(new HashSet<>(Collections.singleton(defaultRole)))
                     .build();
 
-            UserEntity savedUser = userRepository.save(user);
-
-            return mapToDto(savedUser);
+            return mapToDto(userRepository.saveAndFlush(user));
         } catch (Exception e) {
-            log.error("Has error while saving user in Keycloak, error message: {}", e.getMessage(), e);
+            if (keycloakId != null) {
+                try {
+                    keycloak.realm(realm).users().get(keycloakId).remove();
+                } catch (Exception cleanupError) {
+                    log.error("Failed to rollback Keycloak user {}: {}",
+                            keycloakId, cleanupError.getMessage(), cleanupError);
+                }
+            }
+            log.error("Error while registering user {}: {}", request.getUsername(), e.getMessage(), e);
             throw e;
         }
     }
@@ -108,49 +110,30 @@ public class UserServiceImpl implements UserService {
     @Override
     @Transactional
     public UserResponseDto updateUserRoles(UserRequestDto userDto) {
-        if (userDto.getId() == null) {
-            throw new RuntimeException("User ID cannot be null for updating roles");
-        }
-
-        if (CollectionUtils.isEmpty(userDto.getRoles())) {
-            throw new RuntimeException("Roles list cannot be null or empty");
-        }
-
-        UserEntity user = userRepository.findById(userDto.getId())
-                .orElseThrow(() -> new RuntimeException("User not found with id: " + userDto.getId()));
-
-        Set<RoleEntity> roles = roleRepository.findAllByNameIn(userDto.getRoles());
-        if (roles.isEmpty()) {
-            throw new RuntimeException("No valid roles found for the provided role names");
-        }
-
-        // Sync roles to Keycloak
-        syncRolesToKeycloak(user.getKeycloakId(), userDto.getRoles());
-
-        user.setRoles(roles);
-        UserEntity updatedUser = userRepository.save(user);
-
-        return mapToDto(updatedUser);
-    }
-
-    private void syncRolesToKeycloak(String keycloakId, Set<String> roleNames) {
-        UserResource userResource = keycloak.realm(realm).users().get(keycloakId);
-
-        // Get all available roles in realm to find the correct RoleRepresentations
-        List<RoleRepresentation> realmRoles = keycloak.realm(realm).roles().list();
-
-        List<RoleRepresentation> rolesToAdd = realmRoles.stream()
-                .filter(role -> roleNames.contains(role.getName()))
-                .collect(Collectors.toList());
-
-        if (!rolesToAdd.isEmpty()) {
-            // Remove existing roles first if you want to perform a full sync,
-            // or just add new ones. Usually for "updateUserRoles" we replace.
-            List<RoleRepresentation> currentRoles = userResource.roles().realmLevel().listAll();
-            if (!currentRoles.isEmpty()) {
-                userResource.roles().realmLevel().remove(currentRoles);
+        try {
+            if (userDto.getId() == null) {
+                throw new RuntimeException("User ID cannot be null for updating roles");
             }
-            userResource.roles().realmLevel().add(rolesToAdd);
+
+            if (CollectionUtils.isEmpty(userDto.getRoles())) {
+                throw new RuntimeException("Roles list cannot be null or empty");
+            }
+
+            UserEntity user = userRepository.findById(userDto.getId())
+                    .orElseThrow(() -> new RuntimeException("User not found with id: " + userDto.getId()));
+
+            Set<RoleEntity> roles = roleRepository.findAllByNameIn(userDto.getRoles());
+            if (roles.isEmpty()) {
+                throw new RuntimeException("No valid roles found for the provided role names");
+            }
+
+            user.setRoles(roles);
+            UserEntity updatedUser = userRepository.save(user);
+
+            return mapToDto(updatedUser);
+        } catch (Exception e) {
+            log.error("Error while updating user {}: {}", userDto.getUsername(), e.getMessage(), e);
+            throw e;
         }
     }
 
