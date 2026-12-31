@@ -1,13 +1,19 @@
 package com.v2nhung.spotify.users.service.impl;
 
+import com.v2nhung.common.dto.UploadItemResult;
+import com.v2nhung.common.util.MediaStorageService;
+import com.v2nhung.security.repository.KeycloakUserRepository;
+import com.v2nhung.spotify.users.data.entity.PermissionEntity;
 import com.v2nhung.spotify.users.dto.request.RegisterRequestDto;
 import com.v2nhung.spotify.users.dto.request.UserRequestDto;
+import com.v2nhung.spotify.users.dto.response.PresignedUrlResponseDto;
 import com.v2nhung.spotify.users.dto.response.UserResponseDto;
 import com.v2nhung.spotify.users.data.entity.RoleEntity;
 import com.v2nhung.spotify.users.data.entity.UserEntity;
 import com.v2nhung.spotify.users.data.repository.RoleRepository;
 import com.v2nhung.spotify.users.data.repository.UserRepository;
 import com.v2nhung.spotify.users.service.UserService;
+import jakarta.ws.rs.BadRequestException;
 import jakarta.ws.rs.core.Response;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -17,13 +23,18 @@ import org.keycloak.representations.idm.CredentialRepresentation;
 import org.keycloak.representations.idm.UserRepresentation;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
+import org.springframework.security.core.GrantedAuthority;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.CollectionUtils;
+import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.time.Duration;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -33,10 +44,12 @@ import java.util.stream.Collectors;
 public class UserServiceImpl implements UserService {
 
     private static final String DEFAULT_ROLE = "ROLE_USER";
+    private static final Duration AVATAR_URL_TTL = Duration.ofHours(1);
 
     private final Keycloak keycloak;
     private final UserRepository userRepository;
     private final RoleRepository roleRepository;
+    private final MediaStorageService mediaStorageService;
 
     @Value("${keycloak.realm}")
     private String realm;
@@ -137,6 +150,87 @@ public class UserServiceImpl implements UserService {
         }
     }
 
+    @Override
+    @Transactional(readOnly = true)
+    public UserResponseDto getCurrentUser(String keycloakId) {
+        UserEntity user = userRepository.findByKeycloakId(keycloakId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
+                        "User not found with keycloakId: " + keycloakId));
+
+        return mapToDto(user);
+    }
+
+    @Override
+    @Transactional
+    public UserResponseDto updateAvatar(String keycloakId, String objectKey) {
+        UserEntity user = userRepository.findByKeycloakId(keycloakId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
+                        "User not found with keycloakId: " + keycloakId));
+
+        String oldObjectKey = user.getAvatarUrl();
+        if (oldObjectKey != null && !oldObjectKey.isBlank() && !oldObjectKey.equals(objectKey)) {
+            try {
+                mediaStorageService.deleteObject(oldObjectKey);
+            } catch (Exception e) {
+                log.error("Failed to delete old avatar {} for user {}: {}",
+                        oldObjectKey, keycloakId, e.getMessage(), e);
+            }
+        }
+
+        user.setAvatarUrl(objectKey);
+        return mapToDto(userRepository.save(user));
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public PresignedUrlResponseDto getAvatarPresignedUrl(String keycloakId) {
+        UserEntity user = userRepository.findByKeycloakId(keycloakId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
+                        "User not found with keycloakId: " + keycloakId));
+
+        String objectKey = user.getAvatarUrl();
+        if (objectKey == null || objectKey.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "User has no avatar");
+        }
+
+        try {
+            String url = mediaStorageService.generatePresignedUrl(objectKey, AVATAR_URL_TTL);
+            return PresignedUrlResponseDto.builder()
+                    .objectKey(objectKey)
+                    .url(url)
+                    .expiresInSeconds(AVATAR_URL_TTL.toSeconds())
+                    .build();
+        } catch (Exception e) {
+            log.error("Failed to generate presigned URL for avatar {}: {}", objectKey, e.getMessage(), e);
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Failed to generate avatar URL");
+        }
+    }
+
+    @Override
+    public UploadItemResult uploadFile(MultipartFile file, String folder) {
+        if (file == null || file.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "File must not be empty");
+        }
+
+        UploadItemResult result = mediaStorageService.uploadFile(file, folder);
+        if (!result.success()) {
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, result.error());
+        }
+        return result;
+    }
+
+    private String resolveAvatarUrl(String objectKey) {
+        if (objectKey == null || objectKey.isBlank()) {
+            return null;
+        }
+        try {
+            return mediaStorageService.generatePresignedUrl(objectKey, AVATAR_URL_TTL);
+        } catch (Exception e) {
+            log.error("Failed to generate presigned URL for avatar {}: {}", objectKey, e.getMessage(), e);
+            return null;
+        }
+    }
+
     private UserResponseDto mapToDto(UserEntity user) {
         return UserResponseDto.builder()
                 .id(user.getId())
@@ -144,6 +238,7 @@ public class UserServiceImpl implements UserService {
                 .username(user.getUsername())
                 .email(user.getEmail())
                 .fullName(user.getFullName())
+                .avatarUrl(resolveAvatarUrl(user.getAvatarUrl()))
                 .roles(user.getRoles().stream().map(RoleEntity::getName).collect(Collectors.toList()))
                 .build();
     }

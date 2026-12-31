@@ -34,6 +34,11 @@ spring:
     multipart:
       max-file-size: 100MB
       max-request-size: 100MB
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: ${KEYCLOAK_URL:http://localhost:7080}/realms/${KEYCLOAK_REALM:spotify-realm}
 
 management:
   health:
