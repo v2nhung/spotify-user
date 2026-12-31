@@ -74,4 +74,14 @@ feign:
         loggerLevel: FULL
 
 keycloak:
-  realm: ${KEYCLOAK_REALM:spotify}
+  realm: ${KEYCLOAK_REALM:spotify-realm}
+  server-url: ${KEYCLOAK_URL:http://localhost:7080}
+  client-id: ${KEYCLOAK_CLIENT_ID:spotify-admin}
+  client-secret: ${KEYCLOAK_CLIENT_SECRET:MCNCqZKXwBSPJd8NATnqLJgiX9Y4tDUH}
+
+b2:
+  endpoint: ${B2_ENDPOINT:https://s3.us-east-005.backblazeb2.com}
+  region: ${B2_REGION:us-east-005}
+  bucket: ${B2_BUCKET:vanhungSpotify}
+  access-key: ${B2_ACCESS_KEY:}
+  secret-key: ${B2_SECRET_KEY:}
